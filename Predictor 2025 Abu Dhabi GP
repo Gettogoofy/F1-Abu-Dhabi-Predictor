@@ -1,0 +1,220 @@
+import fastf1
+import pandas as pd
+import requests
+
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import mean_absolute_error
+from sklearn.impute import SimpleImputer
+from xgboost import XGBRegressor
+import matplotlib.pyplot as plt
+
+# ------------------------------------------------------------
+# 1. Load 2024 race data (used as training signal)
+# ------------------------------------------------------------
+
+fastf1.Cache.enable_cache("f1_cache")
+
+# NOTE: You originally used round 24 with a "Qatar" comment.
+# I keep your round number so it matches your environment.
+session_2024 = fastf1.get_session(2024, 24, "R")
+session_2024.load()
+
+# Keep basic timing columns
+laps_2024 = session_2024.laps[["Driver", "LapTime", "Sector1Time", "Sector2Time", "Sector3Time"]].copy()
+laps_2024.dropna(subset=["LapTime", "Sector1Time", "Sector2Time", "Sector3Time"], inplace=True)
+
+# Convert lap and sector times to seconds
+for col in ["LapTime", "Sector1Time", "Sector2Time", "Sector3Time"]:
+    laps_2024[f"{col} (s)"] = laps_2024[col].dt.total_seconds()
+
+# Aggregate sector times by driver (proxy for how they behaved on that track)
+sector_times_2024 = laps_2024.groupby("Driver").agg({
+    "Sector1Time (s)": "mean",
+    "Sector2Time (s)": "mean",
+    "Sector3Time (s)": "mean"
+}).reset_index()
+
+sector_times_2024["TotalSectorTime (s)"] = (
+    sector_times_2024["Sector1Time (s)"] +
+    sector_times_2024["Sector2Time (s)"] +
+    sector_times_2024["Sector3Time (s)"]
+)
+
+# Target: mean race lap time in this race per driver (in seconds)
+mean_lap_by_driver = laps_2024.groupby("Driver")["LapTime (s)"].mean()
+
+# ------------------------------------------------------------
+# 2. Abu Dhabi 2025 quali + team data (features)
+# ------------------------------------------------------------
+
+# Qualifying data (seconds) for Abu Dhabi 2025
+qualifying_2025 = pd.DataFrame({
+    "Driver": ["RUS", "VER", "PIA", "NOR", "HAM", "LEC", "ALO", "HUL", "ALB", "SAI", "STR", "OCO", "GAS"],
+    "QualifyingTime (s)": [
+        82.645,  # RUS
+        82.207,  # VER
+        82.437,  # PIA
+        82.408,  # NOR
+        83.394,  # HAM
+        82.730,  # LEC
+        82.902,  # ALO
+        83.450,  # HUL
+        83.416,  # ALB
+        83.042,  # SAI
+        83.097,  # STR
+        82.913,  # OCO
+        83.468   # GAS
+    ]
+})
+
+# Constructors' (toy) points for a team performance feature
+team_points = {
+    "McLaren": 800,
+    "Mercedes": 459,
+    "Red Bull": 426,
+    "Williams": 137,
+    "Ferrari": 382,
+    "Haas": 73,
+    "Aston Martin": 80,
+    "Kick Sauber": 68,
+    "Racing Bulls": 92,
+    "Alpine": 22
+}
+
+max_points = max(team_points.values())
+team_performance_score = {team: pts / max_points for team, pts in team_points.items()}
+
+# Map drivers to teams (make sure all drivers appear here!)
+driver_to_team = {
+    "VER": "Red Bull",
+    "NOR": "McLaren",
+    "PIA": "McLaren",
+    "LEC": "Ferrari",
+    "RUS": "Mercedes",
+    "HAM": "Ferrari",
+    "GAS": "Alpine",
+    "ALO": "Aston Martin",
+    "TSU": "Racing Bulls",  # not used in this quali set, but fine
+    "SAI": "Williams",
+    "HUL": "Kick Sauber",
+    "OCO": "Alpine",
+    "STR": "Aston Martin",
+    "ALB": "Williams",      
+}
+
+qualifying_2025["Team"] = qualifying_2025["Driver"].map(driver_to_team)
+qualifying_2025["TeamPerformanceScore"] = qualifying_2025["Team"].map(team_performance_score)
+
+# ------------------------------------------------------------
+# 3. Merge Abu Dhabi features with Qatar 2024 sector data
+# ------------------------------------------------------------
+
+merged_data = qualifying_2025.merge(
+    sector_times_2024[["Driver", "TotalSectorTime (s)"]],
+    on="Driver",
+    how="left"
+)
+
+# Keep only drivers that exist in the 2024 race data (have a target)
+merged_data = merged_data[merged_data["Driver"].isin(mean_lap_by_driver.index)].copy()
+
+# 4. Weather for Abu Dhabi 2025 (toy feature)
+
+API_KEY = ""  
+lat, lon = 24.4672, 54.6031  # Yas Marina coordinates
+
+rain_probability = 0.0  # 0–1
+temperature = 25.0      # °C
+
+try:
+    weather_url = "http://api.openweathermap.org/data/2.5/forecast"
+    params = {
+        "lat": lat,
+        "lon": lon,
+        "appid": API_KEY,
+        "units": "metric",  # get °C
+    }
+    response = requests.get(weather_url, params=params, timeout=10)
+    response.raise_for_status()
+    weather_data = response.json()
+
+    # You wanted the forecast at race start time
+    forecast_time = "2025-12-07 13:00:00"
+    forecast_list = weather_data.get("list", [])
+    forecast_data = next((f for f in forecast_list if f.get("dt_txt") == forecast_time), None)
+
+    if forecast_data is not None:
+        rain_probability = float(forecast_data.get("pop", 0.0))
+        temperature = float(forecast_data.get("main", {}).get("temp", 25.0))
+
+except Exception as e:
+    print(f"Weather API failed ({e}). Using default weather values.")
+
+# Simple toy adjustment: scale quali time slightly with rain probability
+# (relative order stays the same, but at least weather is used)
+weather_factor = 1.0 + 0.05 * rain_probability  # +5% at 100% rain
+merged_data["QualifyingTimeAdj (s)"] = merged_data["QualifyingTime (s)"] * weather_factor
+
+merged_data["RainProbability"] = rain_probability
+merged_data["Temperature"] = temperature
+
+# ------------------------------------------------------------
+# 5. Build ML dataset (features + target)
+# ------------------------------------------------------------
+
+feature_cols = [
+    "QualifyingTimeAdj (s)",
+    "TeamPerformanceScore",
+    "TotalSectorTime (s)",
+    "RainProbability",
+    "Temperature",
+]
+
+X = merged_data[feature_cols]
+y = mean_lap_by_driver.reindex(merged_data["Driver"]).values
+
+# Impute any missing values (just in case)
+imputer = SimpleImputer(strategy="median")
+X_imputed = imputer.fit_transform(X)
+
+# Train-test split (tiny sample → MAE is just a rough check)
+X_train, X_test, y_train, y_test = train_test_split(
+    X_imputed, y, test_size=0.3, random_state=39
+)
+
+# XGBoost regressor (kept relatively small to avoid absurd overfitting on 10–12 rows)
+model = XGBRegressor(
+    n_estimators=100,
+    learning_rate=0.1,
+    max_depth=3,
+    subsample=0.8,
+    colsample_bytree=0.8,
+    random_state=39,
+)
+
+model.fit(X_train, y_train)
+
+# Evaluate on hold-out (small sample → don't overinterpret)
+y_pred_test = model.predict(X_test)
+mae = mean_absolute_error(y_test, y_pred_test)
+print(f"Model Error (MAE) on hold-out set: {mae:.3f} seconds")
+
+# ------------------------------------------------------------
+# 6. Predict race pace for Abu Dhabi 2025 drivers
+# ------------------------------------------------------------
+
+merged_data["PredictedRaceLapTime (s)"] = model.predict(X_imputed)
+
+final_results = merged_data.sort_values(
+    by=["PredictedRaceLapTime (s)", "QualifyingTimeAdj (s)"]
+).reset_index(drop=True)
+
+print("\nPredicted race pace ranking (lower = faster):")
+print(final_results[["Driver", "PredictedRaceLapTime (s)", "QualifyingTimeAdj (s)", "TeamPerformanceScore"]])
+
+podium = final_results.head(3)
+
+print("\n🏆 Predicted Top 3 🏆")
+print(f"🥇 P1: {podium.iloc[0]['Driver']}")
+print(f"🥈 P2: {podium.iloc[1]['Driver']}")
+print(f"🥉 P3: {podium.iloc[2]['Driver']}")
